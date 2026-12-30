@@ -30,20 +30,30 @@ export async function GET(req: Request) {
     if (createError) throw createError;
 
     const { data: me, error: meError } = await admin.from("xp_profiles")
-      .select("user_id,name,points,skill_xp,updated_at")
+      .select("user_id,name,points,skill_xp,season_month,updated_at")
       .eq("user_id", auth.user.id).single();
     if (meError) throw meError;
 
+    const reqMonth = new URL(req.url).searchParams.get("month") || "";
+    const activeMonth = /^\d{4}-\d{2}$/.test(reqMonth)
+      ? reqMonth
+      : (typeof me.season_month === "string" && /^\d{4}-\d{2}$/.test(me.season_month)
+          ? me.season_month
+          : new Date().toISOString().slice(0, 7));
+
     const { data: rows, error: rowsError } = await admin.from("xp_profiles")
-      .select("user_id,name,points")
+      .select("user_id,name,points,season_month")
       .neq("user_id", auth.user.id)
       .order("points", { ascending: false })
       .limit(200);
     if (rowsError) throw rowsError;
 
     return Response.json({
-      me: { points: me.points, skill_xp: me.skill_xp || {}, name: me.name, updated_at: me.updated_at },
-      players: (rows || []).map((row: { name?: unknown; points?: unknown }) => ({ n: cleanName(row.name, "Player"), p: Number(row.points) || 0, real: 1 })),
+      me: { points: me.points, skill_xp: me.skill_xp || {}, name: me.name, season_month: me.season_month || null, updated_at: me.updated_at },
+      players: (rows || []).map((row: { name?: unknown; points?: unknown; season_month?: unknown }) => {
+        const sameSeason = !row.season_month || row.season_month === activeMonth;
+        return { n: cleanName(row.name, "Player"), p: sameSeason ? (Number(row.points) || 0) : 0, real: 1 };
+      }),
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("XP leaderboard query failed.", error instanceof Error ? error.message : "Unknown error");

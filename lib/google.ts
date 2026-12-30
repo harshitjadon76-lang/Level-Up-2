@@ -88,6 +88,25 @@ function endOf(date: string, time: string, min: number) {
   return `${d}T${pad(Math.floor(mm / 60))}:${pad(mm % 60)}:00`;
 }
 
+const SKILL_GCAL_COLORS: Record<string, string> = {
+  tech: "9",          // Blueberry
+  fitness: "10",      // Basil (green)
+  mindset: "4",       // Flamingo (pink)
+  academics: "6",     // Tangerine (orange)
+  personality: "3",   // Grape (purple)
+  communication: "7", // Peacock (teal)
+};
+const GCAL_COLOR_POOL = ["1", "2", "3", "4", "5", "6", "7", "9", "10", "11"];
+function gcalColorForTask(t: TaskIn): string {
+  if (t.done) return "8"; // Graphite (grey) for completed tasks
+  const key = (t.sk || "").trim().toLowerCase();
+  if (key && SKILL_GCAL_COLORS[key]) return SKILL_GCAL_COLORS[key];
+  const seed = `${key || t.t || t.id}`;
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return GCAL_COLOR_POOL[h % GCAL_COLOR_POOL.length];
+}
+
 export function eventBody(t: TaskIn) {
   const tz = t.tz || "Asia/Kolkata";
   return {
@@ -95,7 +114,7 @@ export function eventBody(t: TaskIn) {
     description: `Skill: ${t.sk || "-"} · ${t.pri || "-"} priority · ${t.pts ?? 0} trophies\nPlanned by Level Up`,
     start: { dateTime: `${t.date}T${t.time}:00`, timeZone: tz },
     end: { dateTime: endOf(t.date, t.time, Math.max(5, t.min || 30)), timeZone: tz },
-    colorId: t.done ? "8" : undefined,
+    colorId: gcalColorForTask(t),
     reminders: t.done
       ? { useDefault: false, overrides: [] }
       : {

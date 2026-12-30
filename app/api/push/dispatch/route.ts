@@ -1,9 +1,18 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import webpush from "web-push";
 import { createAdminClient } from "@/lib/admin";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+function endpointDigest(endpoint: string) {
+  return createHash("sha256").update(endpoint).digest("hex").slice(0, 12);
+}
+function inDueWindow(local: { date: string; minute: number }, dueDate: string, dueMinute: number, windowMins = 15) {
+  if (local.date === dueDate && local.minute >= dueMinute && local.minute <= dueMinute + windowMins) return true;
+  if (dueMinute + windowMins >= 1440 && local.date === dateShift(dueDate, 1) && local.minute <= dueMinute + windowMins - 1440) return true;
+  return false;
+}
 
 function constantTimeEqual(a: string, b: string) {
   const x = Buffer.from(a), y = Buffer.from(b);
@@ -84,7 +93,7 @@ export async function GET(req: Request) {
       const scheduled = h * 60 + m;
       let dueDate = task.date, dueMinute = scheduled - leadMinutes;
       if (dueMinute < 0) { dueDate = dateShift(dueDate, -1); dueMinute += 1440; }
-      if (local.date === dueDate && local.minute >= dueMinute && local.minute <= dueMinute + 2) {
+      if (inDueWindow(local, dueDate, dueMinute)) {
         const title = String(task.t || "Your next task").slice(0, 160);
         const key = `task:${task.date}:${String(task.id)}:${leadMinutes}`;
         candidates.push({ key, title: leadMinutes ? `${title} starts in ${leadMinutes} min` : `Time for ${title}`, body: `Scheduled for ${task.time}. Open Level Up to review your plan.`, url: "/" });
@@ -92,13 +101,34 @@ export async function GET(req: Request) {
     }
     if (rs.dailyEnabled === true && typeof rs.dailyTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(rs.dailyTime)) {
       const [dh, dm] = rs.dailyTime.split(":").map(Number), due = dh * 60 + dm;
-      if (local.minute >= due && local.minute <= due + 2) {
-        candidates.push({ key: `daily:${local.date}`, title: "Your Level Up check-in ☀️", body: "Take a moment to review today's goals and progress.", url: "/" });
+      const dailyDate = local.minute >= due && local.minute <= due + 15
+        ? local.date
+        : (due + 15 >= 1440 && local.minute <= due + 15 - 1440 ? dateShift(local.date, -1) : null);
+      if (dailyDate) {
+        const vibeNotifs = [
+          { title: "Did you tick your boxes today? ✅", body: "A few taps now keep your momentum alive. Don't leave today blank." },
+          { title: "Your to-do list is waiting 📋", body: "Plan your next move—assign your tasks and own the day." },
+          { title: "Ready to lock in? 🎯", body: "One focused session beats three distracted hours. Start a timer?" },
+          { title: "Your streak is hanging by a thread 🔥", body: "Don't let your hard work reset—check off your habits if they're done." },
+          { title: "Level Up misses you ✨", body: "Your progress is right where you left it. Jump back in and claim today's XP." },
+          { title: "Small wins stack fast ⚡", body: "Even one completed task today counts. Knock something easy off your list." },
+          { title: "Quick check-in: how's the day going? 🌙", body: "Log your habits, sip some water, and give yourself credit for showing up." },
+          { title: "Future you is cheering for you 🏆", body: "Stay consistent for just 15 minutes today—your future rank will thank you." },
+          { title: "Don't break the chain 🔗", body: "Consistency is your superpower. Check in before the day wraps up." },
+          { title: "Unfinished quests nearby 🗡️", body: "You've got trophies waiting on the table. Hop in and clear your board." },
+        ];
+        const seed = `${dailyDate}:${sub.user_id}`;
+        let h = 0;
+        for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+        const pick = vibeNotifs[h % vibeNotifs.length];
+        candidates.push({ key: `daily:${dailyDate}`, title: pick.title, body: pick.body, url: "/" });
       }
     }
+    const devSuffix = `#${endpointDigest(String(sub.endpoint || ""))}`;
     for (const item of candidates) {
+      const deliveryKey = `${item.key}${devSuffix}`;
       let claimed = false;
-      try { claimed = await claimDelivery(admin, sub.user_id, item.key); }
+      try { claimed = await claimDelivery(admin, sub.user_id, deliveryKey); }
       catch { skipped++; continue; }
       if (!claimed) { skipped++; continue; }
       try {
@@ -112,7 +142,7 @@ export async function GET(req: Request) {
         }), { TTL: 300 });
         sent++;
       } catch (e) {
-        await admin.from("push_delivery_log").delete().eq("user_id", sub.user_id).eq("notification_key", item.key);
+        await admin.from("push_delivery_log").delete().eq("user_id", sub.user_id).eq("notification_key", deliveryKey);
         const status = typeof e === "object" && e !== null && "statusCode" in e ? Number((e as { statusCode: unknown }).statusCode) : 0;
         if (status === 404 || status === 410) {
           await admin.from("push_subscriptions").delete().eq("endpoint", sub.endpoint);

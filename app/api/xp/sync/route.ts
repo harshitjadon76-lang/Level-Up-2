@@ -57,7 +57,12 @@ export async function POST(req: Request) {
     const { data: currentProfile, error: currentProfileError } = await admin.from("xp_profiles")
       .select("season_month").eq("user_id", auth.user.id).single();
     if (currentProfileError) throw currentProfileError;
-    if (currentProfile.season_month !== seasonMonth) {
+    if (!currentProfile.season_month) {
+      const { error: seasonStampError } = await admin.from("xp_profiles")
+        .update({ season_month: seasonMonth, updated_at: new Date().toISOString() })
+        .eq("user_id", auth.user.id);
+      if (seasonStampError) throw seasonStampError;
+    } else if (currentProfile.season_month !== seasonMonth) {
       const { error: seasonResetError } = await admin.from("xp_profiles")
         .update({ points: 0, season_month: seasonMonth, updated_at: new Date().toISOString() })
         .eq("user_id", auth.user.id);
@@ -73,7 +78,7 @@ export async function POST(req: Request) {
       const year = Number(match[1]);
       const rawMonth = match[2];
       let monthNumber = Number(rawMonth);
-      if (rawMonth.length === 1) monthNumber += 1; // legacy month came from Date.getMonth()
+      if (rawMonth.length === 1 || monthNumber === 0) monthNumber += 1; // legacy month came from Date.getMonth()
       if (monthNumber > 12) monthNumber = ((monthNumber - 1) % 12) + 1;
       if (monthNumber < 1) monthNumber = 1;
       return `${year}-${String(monthNumber).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
@@ -98,14 +103,45 @@ export async function POST(req: Request) {
 
     // Rewards are calculated from saved activity on the server. The browser's submitted
     // S.points and S.xp values are intentionally ignored. Event keys make every reward idempotent.
+    const seasonStartIso = `${seasonMonth}-01T00:00:00.000Z`;
+    const { data: existingTaskEvents, error: taskEventsError } = await admin
+      .from("xp_events")
+      .select("event_key,event_type,points_delta,created_at")
+      .eq("user_id", auth.user.id)
+      .in("event_type", ["task_completed", "task_reverted"]);
+    if (taskEventsError) throw taskEventsError;
+
+    const taskServerLedger = new Map<string, { net: number; count: number }>();
+    for (const ev of existingTaskEvents || []) {
+      const k = String(ev.event_key || "");
+      const mSeq = /^task:([^:]+):m:(\d{4}-\d{2}):seq:\d+$/.exec(k);
+      const mLegacy = /^task:([^:]+)$/.exec(k);
+      let taskId = "";
+      let belongsToSeason = false;
+      if (mSeq) {
+        taskId = mSeq[1];
+        belongsToSeason = mSeq[2] === seasonMonth;
+      } else if (mLegacy) {
+        taskId = mLegacy[1];
+        belongsToSeason = String(ev.created_at || "") >= seasonStartIso;
+      }
+      if (!taskId || !belongsToSeason) continue;
+      const entry = taskServerLedger.get(taskId) || { net: 0, count: 0 };
+      entry.net += Number(ev.points_delta) || 0;
+      entry.count += 1;
+      taskServerLedger.set(taskId, entry);
+    }
+
     for (const task of tasks) {
       const id = eventId(task.id);
       const partialMinutes = positiveInt(task.partialMinutes, 0, 480);
       const partialDay = text(task.partialDay, 10);
       if (id && task.partialLogged === true && partialMinutes > 0 && /^\d{4}-\d{2}-\d{2}$/.test(partialDay)) {
-        events.push({ key: `task-partial:${id}:${partialDay}`, type: "task_partial", points: partialMinutes * 2, skill: null, skillDelta: 0 });
+        const partialPts = partialDay.slice(0, 7) === seasonMonth ? partialMinutes * 2 : 0;
+        events.push({ key: `task-partial:${id}:${partialDay}`, type: "task_partial", points: partialPts, skill: null, skillDelta: 0 });
       }
     }
+    const desiredTaskPoints = new Map<string, number>();
     for (const task of tasks) {
       const id = eventId(task.id);
       if (!id || task.done !== true || task.fail === true) continue;
@@ -115,7 +151,23 @@ export async function POST(req: Request) {
       // Academic/Tech/Communication advance by logged minutes; Mindset/Fitness advance only via habits.
       const skillDelta = ["Academics", "Tech", "Communication", "Mindset", "Fitness"].includes(category) ? 0 : reward.points + directPersonalityLevelUp;
       const partialCredit = task.partialLogged === true ? positiveInt(task.partialMinutes, 0, 480) * 2 : 0;
-      events.push({ key: `task:${id}`, type: "task_completed", points: Math.max(0, (trophyAwards.get(id) || 0) - partialCredit), skill: skillDelta ? reward.skill : null, skillDelta });
+      const doneMonth = completionDate(task).slice(0, 7);
+      const taskPts = doneMonth === seasonMonth ? Math.max(0, (trophyAwards.get(id) || 0) - partialCredit) : 0;
+      desiredTaskPoints.set(id, taskPts);
+      const ledger = taskServerLedger.get(id) || { net: 0, count: 0 };
+      const deltaPts = taskPts - ledger.net;
+      if (deltaPts !== 0) {
+        events.push({
+          key: `task:${id}:m:${seasonMonth}:seq:${ledger.count + 1}`,
+          type: deltaPts > 0 ? "task_completed" : "task_reverted",
+          points: deltaPts,
+          skill: null,
+          skillDelta: 0,
+        });
+      }
+      if (skillDelta > 0) {
+        events.push({ key: `task-skill:${id}`, type: "task_skill", points: 0, skill: reward.skill, skillDelta });
+      }
       if (["Academics", "Tech", "Communication", "Mindset", "Fitness"].includes(category) && task.personalityBonusAwarded === true) {
         events.push({ key: `personality:task:${id}:progress`, type: "personality_inherited_progress", points: 0, skill: "Personality", skillDelta: 1 });
         if (["Academics", "Tech", "Communication"].includes(category) && task.personalityLevelUp === true) {
@@ -128,55 +180,82 @@ export async function POST(req: Request) {
         }
       }
     }
+    for (const [id, ledger] of taskServerLedger.entries()) {
+      if (!desiredTaskPoints.has(id) && ledger.net > 0) {
+        events.push({
+          key: `task:${id}:m:${seasonMonth}:seq:${ledger.count + 1}`,
+          type: "task_reverted",
+          points: -ledger.net,
+          skill: null,
+          skillDelta: 0,
+        });
+      }
+    }
 
     const storedMonth = text(state.mk, 7);
-    // The legacy app uses a zero-based, sometimes unpadded month key (e.g. 2026-9).
+    // The legacy app uses a zero-based, sometimes unpadded month key (e.g. 2026-0 or 2026-9).
     // Keep that exact key for deduplication so it matches the client-side habit ledger.
-    const month = /^\d{4}-(?:0?[1-9]|1[0-2])$/.test(storedMonth) ? storedMonth : new Date().toISOString().slice(0, 7);
+    const month = /^\d{4}-(?:0?\d|1[0-2])$/.test(storedMonth) ? storedMonth : new Date().toISOString().slice(0, 7);
+    const { data: existingHabitEvents, error: habitEventsError } = await admin
+      .from("xp_events")
+      .select("event_key,event_type,points_delta")
+      .eq("user_id", auth.user.id)
+      .in("event_type", ["habit_checked", "habit_missed", "habit_reverted"]);
+    if (habitEventsError) throw habitEventsError;
+
+    const habitServerLedger = new Map<string, { net: number; count: number }>();
+    for (const ev of existingHabitEvents || []) {
+      const k = String(ev.event_key || "");
+      const mSeq = /^habit:(\d{4}-\d{1,2}:.+:\d+):seq:\d+$/.exec(k);
+      const mChecked = /^habit:(\d{4}-\d{1,2}:.+:\d+)$/.exec(k);
+      const mMissed = /^habit-missed:(\d{4}-\d{1,2}:.+:\d+)$/.exec(k);
+      const baseKey = mSeq?.[1] || mChecked?.[1] || mMissed?.[1];
+      if (!baseKey) continue;
+      const parts = /^(\d{4}-\d{1,2}):.*:(\d+)$/.exec(baseKey);
+      if (!parts || habitCalendarDate(parts[1], Number(parts[2])).slice(0, 7) !== seasonMonth) continue;
+      const entry = habitServerLedger.get(baseKey) || { net: 0, count: 0 };
+      entry.net += Number(ev.points_delta) || 0;
+      entry.count += 1;
+      habitServerLedger.set(baseKey, entry);
+    }
+
     for (const habit of habits) {
       const name = text(habit.n, 100).trim();
       if (!name || !Array.isArray(habit.d)) continue;
       const category = text(habit.sk, 60) || "Personality";
       for (let index = 0; index < Math.min(31, habit.d.length); index++) {
         const day = index + 1;
-        const eventKey = `habit:${month}:${name.toLowerCase()}:${day}`;
-        if (habit.d[index] === 0) {
-          const missedDate = habitCalendarDate(month, day);
-          const weekday = new Date(missedDate + "T12:00:00").getDay();
-          const restDays = Array.isArray(habit.restDays) ? habit.restDays.map(Number) : [];
-          const shieldedDays = Array.isArray(habit.shieldedDays) ? habit.shieldedDays.map(String) : [];
-          if (!restDays.includes(weekday) && !shieldedDays.includes(missedDate)) {
-            events.push({ key: `habit-missed:${month}:${name.toLowerCase()}:${day}`, type: "habit_missed", points: -7, skill: null, skillDelta: 0 });
+        const baseKey = `${month}:${name.toLowerCase()}:${day}`;
+        const cellDate = habitCalendarDate(month, day);
+        const inSeason = cellDate.slice(0, 7) === seasonMonth;
+        let desiredPts = 0;
+        if (habit.d[index] === 1) {
+          // Flat habit reward: every completed check-in awards +30 trophies.
+          // Missed (0) and rest/shielded (2) days never apply negative trophy penalties.
+          desiredPts = inSeason ? 30 : 0;
+          const monthDayKey = `${month}:${day}`;
+          const bonusMap = isObj(habit.personalityBonusAwarded) ? habit.personalityBonusAwarded : {};
+          const levels = isObj(habit.skillLevelUps) ? habit.skillLevelUps : {};
+          const levelUpAt = isObj(habit.personalityLevelUpAt) ? habit.personalityLevelUpAt : {};
+          if (["Mindset", "Fitness"].includes(category) && bonusMap[monthDayKey] === true) {
+            events.push({ key: `personality:habit:${month}:${name.toLowerCase()}:${day}:progress`, type: "personality_inherited_progress", points: 0, skill: "Personality", skillDelta: 1 });
+            if (levels[monthDayKey] === true) {
+              levelUpCandidates.push({
+                day: cellDate,
+                category,
+                key: `personality:habit:${month}:${name.toLowerCase()}:${day}:levelup`,
+                at: text(levelUpAt[monthDayKey], 40) || `${cellDate}T23:59:59`,
+              });
+            }
           }
-          continue;
         }
-        if (habit.d[index] !== 1) continue;
-        if (eventKey.length > 200) continue;
-        // New habit reward: a completed check-in awards +1 through +7 based on the current streak.
-        // Rest days (2) preserve streak continuity but do not award.
-        const restDays = Array.isArray(habit.restDays) ? habit.restDays.map(Number) : [];
-        let streak = 1;
-        for (let prior = index - 1; prior >= 0; prior--) {
-          const priorDate = habitCalendarDate(month, prior + 1);
-          const weekday = new Date(priorDate + "T12:00:00").getDay();
-          if (habit.d[prior] === 1 || habit.d[prior] === 2 || restDays.includes(weekday)) streak++;
-          else break;
-        }
-        const habitTrophyReward = Math.min(7, Math.max(1, streak));
-        events.push({ key: eventKey, type: "habit_checked", points: habitTrophyReward, skill: null, skillDelta: 0 });
-        const monthDayKey = `${month}:${day}`;
-        const bonusMap = isObj(habit.personalityBonusAwarded) ? habit.personalityBonusAwarded : {};
-        const levels = isObj(habit.skillLevelUps) ? habit.skillLevelUps : {};
-        const levelUpAt = isObj(habit.personalityLevelUpAt) ? habit.personalityLevelUpAt : {};
-        if (["Mindset", "Fitness"].includes(category) && bonusMap[monthDayKey] === true) {
-          events.push({ key: `personality:habit:${month}:${name.toLowerCase()}:${day}:progress`, type: "personality_inherited_progress", points: 0, skill: "Personality", skillDelta: 1 });
-          if (levels[monthDayKey] === true) {
-            levelUpCandidates.push({
-              day: habitCalendarDate(month, day),
-              category,
-              key: `personality:habit:${month}:${name.toLowerCase()}:${day}:levelup`,
-              at: text(levelUpAt[monthDayKey], 40) || `${habitCalendarDate(month, day)}T23:59:59`,
-            });
+        const ledger = habitServerLedger.get(baseKey) || { net: 0, count: 0 };
+        const deltaPts = desiredPts - ledger.net;
+        if (deltaPts !== 0) {
+          const seqKey = `habit:${baseKey}:seq:${ledger.count + 1}`;
+          if (seqKey.length <= 200) {
+            const evType = desiredPts > 0 && deltaPts > 0 ? "habit_checked" : desiredPts < 0 && deltaPts < 0 ? "habit_missed" : "habit_reverted";
+            events.push({ key: seqKey, type: evType, points: deltaPts, skill: null, skillDelta: 0 });
           }
         }
       }

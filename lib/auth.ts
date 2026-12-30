@@ -20,23 +20,3 @@ export async function authed(req: Request) {
     return null;
   }
 }
-
-const hits = new Map<string, number[]>();
-let lastPrune = 0;
-/** Per-process throttle for AI usage. For multi-instance deployment, also configure provider/project quotas. */
-export function allow(userId: string, max = 30, windowMs = 10 * 60 * 1000) {
-  const now = Date.now();
-  const list = (hits.get(userId) || []).filter((t) => now - t < windowMs);
-  if (list.length >= max) return false;
-  list.push(now);
-  hits.set(userId, list);
-  if (now - lastPrune > 60_000) {
-    for (const [id, times] of hits) {
-      const fresh = times.filter((t) => now - t < windowMs);
-      if (fresh.length) hits.set(id, fresh);
-      else hits.delete(id);
-    }
-    lastPrune = now;
-  }
-  return true;
-}

@@ -178,7 +178,7 @@ grant all on public.xp_profiles to service_role;
 grant all on public.xp_events to service_role;
 
 -- Import current profiles without overwriting a profile on subsequent migrations.
-insert into public.xp_profiles (user_id, name, points, skill_xp)
+insert into public.xp_profiles (user_id, name, points, season_month, skill_xp)
 select
   us.user_id,
   left(coalesce(nullif(btrim(us.state #>> '{S,name}'), ''), 'Player'), 80),
@@ -189,14 +189,23 @@ select
     else 0
   end,
   case
+    when coalesce(us.state #>> '{S,activeSeasonMonth}', '') ~ '^\d{4}-\d{2}$'
+    then us.state #>> '{S,activeSeasonMonth}'
+    else to_char(now() at time zone 'UTC', 'YYYY-MM')
+  end,
+  case
     when jsonb_typeof(us.state #> '{S,xp}') = 'object' then us.state #> '{S,xp}'
     else '{}'::jsonb
   end
 from public.user_state us
 on conflict (user_id) do nothing;
 
-insert into public.xp_profiles (user_id, name, points)
-select s.user_id, left(coalesce(nullif(btrim(s.name), ''), 'Player'), 80), least(10000000, greatest(0, s.points))
+insert into public.xp_profiles (user_id, name, points, season_month)
+select
+  s.user_id,
+  left(coalesce(nullif(btrim(s.name), ''), 'Player'), 80),
+  least(10000000, greatest(0, s.points)),
+  to_char(now() at time zone 'UTC', 'YYYY-MM')
 from public.scores s
 on conflict (user_id) do nothing;
 
